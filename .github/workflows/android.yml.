@@ -1,0 +1,49 @@
+name: Build and test Android app
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      RTG_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the project
+        run: unzip -o -q RiseOfTheGod-2.0-project.zip
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Restore signing key
+        if: env.KEYSTORE_BASE64 != ''
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > android/release-key.p12
+          echo "RTG_STORE_FILE=release-key.p12" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: android
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then gradle assembleRelease bundleRelease; else
+            echo "::warning::No signing secrets set, building a DEBUG APK only (not for publishing)"; gradle assembleDebug; fi
+      - name: Verify signature
+        run: |
+          APK=$(find android/app/build/outputs/apk -name '*.apk' | head -1)
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --verbose --print-certs "$APK"
+          mkdir -p dist && cp "$APK" dist/RiseOfTheGod-2.0.0.apk
+          find android/app/build/outputs/bundle -name '*.aab' -exec cp {} dist/RiseOfTheGod-2.0.0.aab \; 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: dist }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Test on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim
+          script: ./tools/smoke-test.sh dist/RiseOfTheGod-2.0.0.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: emulator-screenshots, path: smoke, if-no-files-found: ignore }
